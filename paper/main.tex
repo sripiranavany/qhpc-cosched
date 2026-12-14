@@ -1,0 +1,459 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{siunitx}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+\usepackage[hidelinks]{hyperref}
+
+% Colour-blind-safe palette (Okabe--Ito)
+\definecolor{cA}{HTML}{56B4E9} % rho = 0.50
+\definecolor{cB}{HTML}{009E73} % rho = 0.70
+\definecolor{cC}{HTML}{E69F00} % rho = 0.85
+\definecolor{cD}{HTML}{D55E00} % rho = 0.95
+\definecolor{cLease}{HTML}{0072B2}
+\definecolor{cIntp}{HTML}{CC79A7}
+
+\pgfplotsset{
+  every axis/.append style={font=\scriptsize, label style={font=\scriptsize},
+    tick label style={font=\scriptsize}, legend style={font=\tiny}},
+  rhoA/.style={cA, mark=o, mark size=1.3pt, thick},
+  rhoB/.style={cB, mark=square, mark size=1.2pt, thick},
+  rhoC/.style={cC, mark=triangle, mark size=1.5pt, thick},
+  rhoD/.style={cD, mark=diamond, mark size=1.6pt, thick},
+}
+
+\newcommand{\tq}{t_q}
+\newcommand{\tc}{t_c}
+\newcommand{\seff}{s_{\mathrm{eff}}}
+
+\begin{document}
+
+\title{When Does Interleaving Pay Off? Testing a\\ Quantum--HPC Co-Scheduling Rule under\\ Batch-Queue Contention}
+
+\author{
+\IEEEauthorblockN{Sripiranavan Yogarajah}
+\IEEEauthorblockA{\textit{Heilbronn University of Applied Sciences} \\
+Heilbronn, Germany \\
+syogarajah@stud.hs-heilbronn.de}
+\and
+\IEEEauthorblockN{Varun Jagad}
+\IEEEauthorblockA{\textit{Heilbronn University of Applied Sciences} \\
+Heilbronn, Germany \\
+vjagad@stud.hs-heilbronn.de}
+}
+
+\maketitle
+
+\begin{abstract}
+Layered Quantum-Integrated HPC (QHPC) architectures let a workflow manager either
+\emph{hold} classical nodes while a variational job waits on its QPU
+(simultaneous mode) or \emph{release and re-acquire} them every iteration
+(interleaved mode). A recent architecture by Raj et~al.\ selects the mode with a
+closed-form rule: interleave iff the quantum phase $\tq$ exceeds a constant
+switch overhead~$s$. We test this rule with a discrete-event simulation of a
+64-node partition under EASY backfilling, running VQE/QAOA-style campaigns
+against a heavy-tailed background workload (\num{10240} campaign runs,
+40 seeds, four offered loads). Two assumptions behind the rule do not hold. The
+re-acquisition overhead is not constant: under load its mean grows by up to
+$830\times$ over the nominal \SI{0.2}{s}, because released nodes are
+backfilled by long jobs. The idle time that is freed is mostly not reused:
+other jobs reclaim less than 10\% of it when $\tq \le \SI{30}{s}$ and about
+half when $\tq = \SI{1000}{s}$. As a result, the measured breakeven lies
+at \SIrange{34}{327}{s} rather than \SI{0.2}{s}, and the rule picks the better
+mode in only 16 of 32 load/phase cells. A lease-based variant that protects the
+released nodes with a reservation at the expected return time removes the
+tail-latency risk (zero campaigns slowed by $>25\%$) and lowers the breakeven to
+\SIrange{13}{31}{s}. The results suggest the mode-selection threshold should be
+estimated online from queue state rather than fixed.
+\end{abstract}
+
+\begin{IEEEkeywords}
+quantum-HPC integration, co-scheduling, Slurm, backfilling, variational algorithms, discrete-event simulation
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+QPUs are increasingly deployed as on-premise accelerators inside HPC facilities
+rather than as remote cloud endpoints~\cite{beck2024integrating,schusler2023dutch,slysz2025hybrid}.
+Raj et~al.~\cite{raj2027qhpc} recently proposed a five-layer QHPC
+architecture that treats QPUs as first-class resources. Its layers are user
+requests, workflow management (WMS), resource management (RMS), middleware,
+and physical compute. Resources are grouped into four tiers: CPU nodes (R1),
+CPU+GPU nodes (R2), tightly coupled CPU+GPU+QPU nodes (R3) and remote cloud QPUs
+(R4). The authors state that the work is conceptual and contains no
+experiments.
+
+The central scheduling problem is co-allocating classical nodes and QPU
+access. Variational algorithms such as VQE~\cite{peruzzo2014vqe} and
+QAOA~\cite{farhi2014qaoa} alternate between a classical optimizer step of
+length~$\tc$ and a quantum phase of length~$\tq$. In \emph{simultaneous} mode
+the job holds its classical nodes during $\tq$, so they sit idle. In
+\emph{interleaved} mode it releases them and re-acquires them afterwards.
+Raj et~al.\ model the trade-off in closed form (their Eqs.~1--3) and select
+interleaving iff $\tq > s$, where $s$ is a constant release/re-acquire
+overhead. They illustrate it with $s = \SI{200}{ms}$. The rule matters because
+it decides how much expensive classical capacity sits idle behind every QPU in
+an R3/R4 deployment.
+
+This short paper tests that rule empirically. Our hypothesis is that in a shared batch
+system $s$ is not a constant but a queueing delay that depends on load, and that the
+node time freed by interleaving is reclaimed only if suitable queued work exists.
+Our contributions are:
+\begin{enumerate}
+\item A reproducible discrete-event simulator of hybrid campaigns on an
+  EASY-backfilling partition that reproduces Raj et~al.'s Eqs.~1--2 exactly when
+  there is no contention (Sec.~\ref{sec:method}).
+\item Measurements across four loads and five decades of $\tq$ showing that the
+  breakeven is 2--3 orders of magnitude above the analytical value and that the
+  rule's decisions are right in only half of the cases. The main cost of
+  interleaving is a tail risk, not a mean overhead (Sec.~\ref{sec:results}).
+\item A lease-based interleaving policy that removes the tail and lowers the
+  breakeven by up to $10\times$, together with a sensitivity study and a discussion of
+  threats to validity (Secs.~\ref{sec:results}--\ref{sec:discussion}).
+\end{enumerate}
+
+%=====================================================================
+\section{Baseline Model and Related Work}\label{sec:baseline}
+%=====================================================================
+For a job of $N$ iterations, Raj et~al.~\cite[Sec.~5.3.4]{raj2027qhpc} give
+\begin{align}
+T_{\mathrm{sim}} &= N(\tc+\tq), & I_{\mathrm{sim}} &= N\tq,\\
+T_{\mathrm{int}} &= N(\tc+\tq+s), & I_{\mathrm{int}} &\approx 0,
+\end{align}
+where $T$ is wall-clock time and $I$ is idle classical resource-time. They
+derive the per-iteration net benefit of interleaving as $B = \tq - s$ and
+select interleaving iff $B>0$. The rule rests on three assumptions:
+(\textbf{A1})~$s$ is a constant that does not depend on cluster state;
+(\textbf{A2})~all of the $N\tq$ of freed node-time is reused by other jobs;
+(\textbf{A3})~the expected value is the right decision criterion, so tail
+behaviour can be ignored.
+
+In practice, re-acquisition means re-entering a batch queue.
+Slurm~\cite{yoo2003slurm} and most production schedulers use variants of
+EASY backfilling~\cite{lifka1995easy,mualem2001backfill}: jobs start in
+priority order, the first blocked job receives a reservation, and later jobs may
+start early only if they do not delay that reservation. Backfilling depends on
+user runtime estimates, which are known to be inflated and
+coarse~\cite{mualem2001backfill,tsafrir2007backfill}. Released nodes can
+therefore be taken by a job that runs much longer than the gap $\tq$ that
+released them.
+
+Existing QHPC systems use several integration styles. Some pin the classical
+side to the whole job~\cite{esposito2023hybrid,shehata2024qfw}. Others place
+pilot jobs~\cite{mantha2025pilot,mantha2026middleware} or bi-level
+schedulers~\cite{burgholzer2026mqss} on top of Slurm. Simulation toolkits such
+as iQuantum~\cite{nguyen2024iquantum} model QPU scheduling but not
+re-acquisition through a classical batch queue. Khare
+et~al.~\cite{khare2023splitting} profile how splitting techniques affect hybrid
+throughput. To our knowledge no prior work quantifies when a hybrid job should
+release its classical nodes. This is the gap we address.
+
+%=====================================================================
+\section{Methodology}\label{sec:method}
+%=====================================================================
+\subsection{Simulator and Cluster Model}
+We implemented an event-driven simulator in pure Python using only the standard
+library, about 370 lines. It models a partition of $C=64$ nodes. The scheduler
+performs a pass after every event. Requests are ordered by (priority class,
+submit time). A request starts if it fits now without violating earlier
+reservations. The first blocked normal-priority request and every blocked
+high-priority request receive a reservation at their earliest feasible time.
+The remaining requests are backfilled under the EASY condition. Up to 40 queued
+requests are inspected per pass. Backfilling decisions use runtime
+\emph{estimates}; jobs terminate at their actual runtime.
+
+\subsection{Workload}
+\emph{Background jobs} arrive as a Poisson process. Sizes are drawn from
+$\{1,2,4,8,16\}$ nodes with probabilities $\{.40,.20,.20,.15,.05\}$. Runtimes
+are lognormal (median \SI{600}{s}, $\sigma=1.5$, capped at \SI{8}{h}), matching
+the heavy tails reported in workload studies~\cite{feitelson2015workload}.
+User estimates are the runtime scaled by $U(1,3)$ and rounded up to whole minutes,
+as Slurm time limits are. The arrival rate is set so that the offered load on
+the 48 non-hybrid nodes is $\rho\in\{0.5,0.7,0.85,0.95\}$.
+
+\emph{Hybrid campaigns.} Two campaigns, each needing $n_c=8$ nodes for $N=50$
+iterations, start at a common time after a \SI{36}{h} warm-up. An advance
+reservation~\cite{smith2000advres} ensures that every policy starts from the
+same cluster state. Per iteration, $\tc\sim\mathrm{LN}(\text{mean } \SI{1}{s},
+\sigma{=}0.3)$ and $\tq\sim\mathrm{LN}(\text{mean } \mu_q, \sigma{=}0.5)$. We
+sweep $\mu_q \in \{0.01, 0.1, 1, 10, 30, 100, 300, 1000\}$\,s. Short phases
+correspond roughly to co-located R3 execution, tens to hundreds of seconds to
+large shot budgets on slow-cycle modalities, and the longest values to R4
+cloud queues. The fixed per-acquisition setup cost is $s_0=\SI{0.2}{s}$,
+Raj et~al.'s example value.
+
+\subsection{Policies}
+\textbf{SIM} holds the nodes for the whole campaign.
+\textbf{INT} releases the nodes at every quantum phase and re-enters the queue
+as a normal request when results return, which is Raj et~al.'s interleaved
+mode. \textbf{INTP} is INT with top priority on re-entry, so the request gets a
+reservation but cannot preempt jobs that already took the nodes.
+\textbf{LEASE} is our variant. On release it immediately files a top-priority
+request whose reservation begins at the expected return time
+$t+\hat{t}_q$, with $\hat{t}_q=\mu_q$ taken from the workload descriptor's shot
+budget. Other jobs may borrow the nodes only if their estimate ends before
+that time. The request starts once results return. Outside the lend windows
+the campaign's nodes stay leased and are never planned for other jobs.
+
+\subsection{Metrics}
+Each run uses common random numbers: background traces and hybrid phase
+durations are identical across policies. We report the realized
+per-iteration overhead $\seff = (T - \sum_i(\tc^{(i)}+\tq^{(i)}))/N$. We report
+the reclaimed node-time $u$, defined as the background node-seconds executed on
+released nodes \emph{during} quantum phases per node per iteration, and the
+reclaimed fraction $u/\tq$. The realized net benefit is $B_{\mathrm{real}}=u-\seff$
+in Raj et~al.'s units, which reduces to their $B=\tq-s$ under A1--A2. We also
+report slowdown $T/T_{\mathrm{sim}}$ and tail risk, defined as the share of
+seeds whose slowdown exceeds $1.25$. The breakeven $\tq^\star$ is the smallest
+$\mu_q$ at which the mean of $B_{\mathrm{real}}$ turns positive, interpolated on
+a log scale. All values are means over 40 seeds with 95\% confidence intervals
+computed over seeds, 10\,240 campaign runs in total.
+
+\emph{Validation.} Under SIM the simulator reproduces Eq.~(1) exactly:
+$\seff=0$ and the idle time equals $\tq$. Under INT at $\rho=0.5$ the median
+$\seff$ is $\SI{0.20}{s}=s_0$ in every $\tq$ cell up to \SI{300}{s},
+which reproduces Eq.~(2) when contention is absent.
+
+%=====================================================================
+\section{Results}\label{sec:results}
+%=====================================================================
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+  group style={group size=3 by 1, horizontal sep=1.25cm},
+  width=0.345\textwidth, height=4.2cm,
+  xmode=log, xmin=0.007, xmax=1500,
+  xlabel={mean quantum phase $\mu_q$ [s]},
+  grid=major, grid style={gray!20},
+]
+\nextgroupplot[ymode=log, ymin=0.1, ymax=400,
+  ylabel={mean overhead $\seff$ [s/iter]},
+  title={(a) A1: re-acquisition overhead (INT)}]
+\addplot[rhoA] table[x=mu_q,y=s_eff]{data/INT_50.dat};
+\addplot[rhoB] table[x=mu_q,y=s_eff]{data/INT_70.dat};
+\addplot[rhoC] table[x=mu_q,y=s_eff]{data/INT_85.dat};
+\addplot[rhoD] table[x=mu_q,y=s_eff]{data/INT_95.dat};
+\addplot[black, dashed, domain=0.007:1500, samples=2] {0.2};
+\node[anchor=south east, font=\tiny] at (axis cs:1000,0.2) {Raj et al.: $s=\SI{0.2}{s}$};
+
+\nextgroupplot[ymin=0, ymax=1.1,
+  ylabel={reclaimed fraction $u/\tq$},
+  title={(b) A2: freed time reused (INT)},
+  legend style={at={(0.02,0.88)}, anchor=north west, fill=white, fill opacity=0.9, text opacity=1}]
+\addplot[rhoA] table[x=mu_q,y=recl]{data/INT_50.dat};
+\addplot[rhoB] table[x=mu_q,y=recl]{data/INT_70.dat};
+\addplot[rhoC] table[x=mu_q,y=recl]{data/INT_85.dat};
+\addplot[rhoD] table[x=mu_q,y=recl]{data/INT_95.dat};
+\addplot[black, dashed, domain=0.007:1500, samples=2] {1};
+\legend{$\rho{=}0.50$,$\rho{=}0.70$,$\rho{=}0.85$,$\rho{=}0.95$}
+\node[anchor=north east, font=\tiny] at (axis cs:1000,0.98) {Raj et al.: all reclaimed};
+
+\nextgroupplot[ymin=-0.03, ymax=0.6,
+  ylabel={P(slowdown $>1.25$)},
+  title={(c) A3: tail risk},
+  legend style={at={(0.98,0.98)}, anchor=north east, fill=white, fill opacity=0.85, text opacity=1}]
+\addplot[rhoA] table[x=mu_q,y=p_bad]{data/INT_50.dat};
+\addplot[rhoB] table[x=mu_q,y=p_bad]{data/INT_70.dat};
+\addplot[rhoC] table[x=mu_q,y=p_bad]{data/INT_85.dat};
+\addplot[rhoD] table[x=mu_q,y=p_bad]{data/INT_95.dat};
+\addplot[cLease, very thick, dashed] table[x=mu_q,y=p_bad]{data/LEASE_95.dat};
+\addlegendimage{empty legend}
+\legend{,,,,LEASE (all $\rho$)}
+\end{groupplot}
+\end{tikzpicture}
+\vspace{-2mm}
+\caption{Testing the three assumptions behind the rule $\tq>s$ under queue
+re-entry interleaving (INT), with 40 seeds per point. (a) The mean
+re-acquisition overhead exceeds the constant $s=\SI{0.2}{s}$ by up to
+$830\times$ and grows with load. (b) Only a small fraction of the freed node-time
+is used by other jobs. (c) Up to 20\% ($\rho=0.7$) and 50\% ($\rho=0.95$) of
+campaigns are slowed by more than 25\%. LEASE has zero such campaigns at every load.}
+\label{fig:assumptions}
+\vspace{-3mm}
+\end{figure*}
+
+\subsection{A1: The switch overhead is a queueing delay}
+Fig.~\ref{fig:assumptions}a shows that $s$ is constant only at $\rho=0.5$. At
+higher loads the mean overhead per iteration rises to
+\SIrange{15}{35}{s} even when the quantum phase lasts only \SI{10}{ms}, and to
+\SI{166}{s} at $\rho=0.95,\ \mu_q=\SI{1000}{s}$.
+The mechanism is the same in all cases. When a campaign releases 8 nodes, the
+blocked head-of-queue job or a backfill candidate starts on them and keeps them
+for minutes to hours. The campaign then waits for unrelated jobs to finish.
+Longer quantum phases leave a wider window for this to happen, so the overhead
+grows with $\tq$. Raj et~al.'s model treats $s$ and $\tq$ as independent; in our
+runs they are correlated.
+
+\subsection{A2: Freed time is mostly not reclaimed}
+Raj et~al.'s $I_{\mathrm{int}}\approx0$ implicitly treats freed node-time as
+useful. Fig.~\ref{fig:assumptions}b shows that for $\tq\le\SI{30}{s}$ other
+jobs use only 1--9\% of it. The freed window is shorter than nearly every
+backfill candidate's estimate, and at moderate load there is often nothing
+queued that fits. Reclaim rises with $\tq$ but stays at or below 52\% even
+at \SI{1000}{s}.
+
+\subsection{A3: The cost is a tail, not a mean}
+The median slowdown of INT is benign: at most $1.4\times$ in every cell, and
+$1.02\times$ at $\mu_q=\SI{10}{s}$. The mean is not. At $\rho=0.85$ and
+$\mu_q=\SI{10}{s}$, INT campaigns are on average $3.0\times$ slower than SIM,
+while Eq.~(2) predicts $1.02\times$. Fig.~\ref{fig:assumptions}c shows why:
+whether a campaign hits a long backfilled job is close to a lottery, and
+for short phases 20\% ($\rho=0.7$) to 50\% ($\rho=0.95$) of campaigns lose. Giving the re-acquisition top
+priority (INTP) lowers the mean but leaves the tail almost unchanged
+(Fig.~\ref{fig:slowdown}), because a reservation cannot recall nodes that are
+already running another job.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth, height=4.3cm,
+  xmode=log, ymode=log, xmin=0.007, xmax=1500, ymin=0.9, ymax=30,
+  xlabel={mean quantum phase $\mu_q$ [s]},
+  ylabel={mean slowdown $T/T_{\mathrm{sim}}$},
+  ytick={1,2,5,10,20}, yticklabels={1,2,5,10,20},
+  grid=major, grid style={gray!20},
+  legend style={at={(0.98,0.98)}, anchor=north east, fill=white, fill opacity=0.85, text opacity=1}, legend columns=2]
+\addplot[black, thick, mark=*, mark size=1pt] table[x=mu_q,y=slow]{data/SIM_85.dat};
+\addplot[cD, thick, mark=diamond, mark size=1.6pt] table[x=mu_q,y=slow]{data/INT_85.dat};
+\addplot[cIntp, thick, mark=square, mark size=1.2pt] table[x=mu_q,y=slow]{data/INTP_85.dat};
+\addplot[cLease, thick, mark=o, mark size=1.3pt] table[x=mu_q,y=slow]{data/LEASE_85.dat};
+\addplot[gray, dashed, domain=0.007:1500, samples=60] {(1+x+0.2)/(1+x)};
+\legend{SIM, INT, INTP, LEASE, Eq.~(2) prediction}
+\end{axis}
+\end{tikzpicture}
+\vspace{-2mm}
+\caption{Mean campaign slowdown at $\rho=0.85$. Queue re-entry interleaving
+(INT, INTP) exceeds Raj et~al.'s prediction by more than $10\times$ for short
+phases. LEASE stays within 3\% of the prediction for $\mu_q\ge\SI{10}{s}$.}
+\label{fig:slowdown}
+\vspace{-3mm}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Breakeven $\tq^\star$ [s] above which interleaving yields a positive
+mean net benefit $B_{\mathrm{real}}=u-\seff$. The right-hand columns repeat
+$\rho=0.85$ with one parameter changed.}
+\label{tab:breakeven}
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lrrrr|rrr@{}}
+\toprule
+ & \multicolumn{4}{c|}{offered load $\rho$} & \multicolumn{3}{c}{sensitivity ($\rho{=}.85$)}\\
+Policy & .50 & .70 & .85 & .95 & $C{=}256$ & $s_0{=}\SI{2}{s}$ & 1-s est.\\
+\midrule
+Eq.~(3) (Raj) & 0.2 & 0.2 & 0.2 & 0.2 & 0.2 & 2.0 & 0.2\\
+INT   & 34 & 143 & 272 & 327 & 32 & 287 & 271\\
+INTP  & 34 & 124 & 163 & 192 & 19 & 172 & 162\\
+LEASE & \textbf{13} & \textbf{18} & \textbf{18} & \textbf{31} & \textbf{3.0} & \textbf{38} & \textbf{17}\\
+\bottomrule
+\end{tabular}
+\vspace{-3mm}
+\end{table}
+
+\subsection{Breakeven and decision accuracy}
+Table~\ref{tab:breakeven} reports where interleaving starts to pay off. For
+queue re-entry (INT) the measured breakeven is $170$--$1600\times$ the value of
+Eq.~(3), and it grows with load. When we compare the sign of Raj et~al.'s $B$
+with the sign of the mean measured $B_{\mathrm{real}}$, the rule is correct in
+16 of 32 (load, $\mu_q$) cells for INT and 17 of 32 for INTP. The errors all
+fall in the band $s<\tq<\tq^\star$, where the rule says interleave and
+interleaving loses. This band spans \SIrange{1}{30}{s} at $\rho=0.5$ and
+\SIrange{1}{300}{s} at $\rho=0.95$, which is the regime of shot-heavy R3 jobs
+and short R4 queues.
+
+\subsection{Lease-based interleaving}
+Protecting released nodes with a reservation at the expected return time
+changes the picture. LEASE campaigns are never slowed by more than 25\%
+(Fig.~\ref{fig:assumptions}c). Their mean slowdown is at most $1.06\times$ for
+$\mu_q\ge\SI{10}{s}$ at every load (Fig.~\ref{fig:slowdown}), and the breakeven
+falls to \SIrange{13}{31}{s}. The cost is lower reclaim at long phases: 22\%
+versus 30\% for INT at $\rho=0.85$, $\mu_q=\SI{300}{s}$, because jobs whose
+estimates overrun the lease are kept out. Below the breakeven no backfill job
+fits into the lent window, so LEASE gains nothing over SIM and should fall back
+to holding the nodes.
+
+\subsection{Sensitivity}
+The right-hand columns of Table~\ref{tab:breakeven} vary one parameter at a
+time. A $4\times$ larger cluster ($C=256$, with the same two campaigns) has a
+denser stream of short jobs that can fill gaps, which cuts the breakeven by
+$9\times$ for INT and $6\times$ for LEASE. A $10\times$ larger setup cost $s_0$
+mostly affects LEASE, whose overhead is dominated by $s_0$. Contrary to our
+initial hypothesis, removing Slurm's minute granularity from estimates has no
+measurable effect. Reclaim is limited by how many jobs are short enough to fit
+in the window, not by how precisely their length is stated.
+
+%=====================================================================
+\section{Discussion and Threats to Validity}\label{sec:discussion}
+%=====================================================================
+\emph{Implications for QHPC architects.} The co-scheduling decision in the
+WMS/RMS layers should not compare $\tq$ with a constant. The quantity that
+matters is the expected re-acquisition delay given the current queue. EASY-style
+schedulers can already estimate it, for example from Slurm's predicted start
+time for an $n_c$-node request. The quantity should also include a reclaim term
+that reflects whether short enough work is waiting. Because the losses are
+heavy-tailed, the decision should bound tail risk and not only the mean, which
+leads naturally to lease semantics. In Slurm such a lease could plausibly be
+approximated with a short-lived advance reservation per quantum phase.
+Interleaving only pays off with a quantum phase of minutes or more, so the R3
+tier, with sub-second phases, should hold its nodes.
+
+\emph{Internal validity.} The simulator ignores scheduler cycle latency (Slurm's
+periodic backfill interval), node failures and preemption. These would
+generally lengthen re-acquisition and strengthen our conclusions. Phase
+durations are i.i.d.\ lognormal, while real QPU queues may be bursty and
+correlated with calibration windows.
+
+\emph{External validity.} The background workload is synthetic, though shaped
+on published characteristics~\cite{feitelson2015workload}. We did not replay
+production traces from a site hosting a QPU. With only two campaigns, QPU
+contention among hybrid jobs is not modelled. The results come from a 64-node
+partition, and the $C=256$ run shows that cluster size shifts every threshold.
+For these reasons the absolute breakeven values should not be transferred
+directly; the qualitative effects are the robust finding: $s$ depends on
+load, reclaim is partial, and the cost is in the tail.
+
+\emph{Construct validity.} Our $B_{\mathrm{real}}$ keeps Raj et~al.'s units,
+which weigh one second of campaign delay against one node-second of reclaim
+per node. Sites may weight these differently. For this reason we also report
+slowdown and tail risk separately.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+We turned the co-scheduling rule of a conceptual QHPC architecture into a
+falsifiable claim and tested it. In a shared, backfilled partition the rule
+``interleave iff $\tq>s$'' underestimates the breakeven by two to three orders
+of magnitude and chooses the right mode only half of the time, because
+re-acquisition is a load-dependent queueing delay with a heavy tail. Leasing
+released nodes until the expected return time removes the tail and moves the
+breakeven to tens of seconds. Next steps are to validate these findings against
+production traces and to test lease semantics on a containerised Slurm testbed
+with simulated QPU backends.
+
+\section*{Artifact Availability}
+The simulator, sweep scripts, raw per-run data (\texttt{results/raw.csv}),
+and the plotting tables are available at [repository URL to be added].
+The full sweep (\num{10240} campaign runs) regenerates in about two minutes on a
+16-core workstation using \texttt{python3 sim/run\_sweep.py}; it uses fixed seeds and
+needs no packages beyond the standard library.
+
+\section*{Acknowledgment}
+In line with IEEE policy, we disclose that an AI system (Claude, Anthropic) was
+used to help implement the simulator and draft this manuscript. The authors
+designed the study, reviewed and verified all code, data and text, and take full
+responsibility for the content.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
